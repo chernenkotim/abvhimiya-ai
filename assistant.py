@@ -59,10 +59,12 @@ SAFETY_SETTINGS = [
     {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"}
 ]
 
+
 def normalize_code(val: str) -> str:
     s = str(val or '').strip().casefold().replace('-', '').replace(' ', '').replace('_', '')
     trans = str.maketrans('асрокемітх', 'acpokemitx')
     return s.translate(trans)
+
 
 def safe_public_product(p) -> dict:
     if isinstance(p, dict):
@@ -72,14 +74,17 @@ def safe_public_product(p) -> dict:
             'url': p.get('url'), 'image': p.get('image'), 'vendor_code': str(p.get('vendor_code', ''))
         }
     if hasattr(p, 'public') and callable(p.public):
-        try: return p.public()
-        except Exception: pass
+        try:
+            return p.public()
+        except Exception:
+            pass
     return {
         'id': str(getattr(p, 'id', '')), 'name': str(getattr(p, 'name', 'Товар')),
         'price': getattr(p, 'price', None), 'available': getattr(p, 'available', True),
         'url': getattr(p, 'url', None), 'image': getattr(p, 'image', None),
         'vendor_code': str(getattr(p, 'vendor_code', ''))
     }
+
 
 async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dict:
     if not domain or not api_key:
@@ -91,7 +96,7 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
 
     clean_domain = domain if domain.endswith('.salesdrive.me') else f"{domain}.salesdrive.me"
     base_url = f"https://{clean_domain}/api/order/list/"
-    headers = {"X-Api-Key": api_key, "Accept": "application/json", "User-Agent": "ABV-AI-Assistant/4.1"}
+    headers = {"X-Api-Key": api_key, "Accept": "application/json", "User-Agent": "ABV-AI-Assistant/4.2"}
 
     is_order_search = len(clean_digits) <= 8 and not clean_digits.startswith(('0', '380'))
 
@@ -201,6 +206,7 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
 
     return {"found": False}
 
+
 class Assistant:
     def __init__(self, settings, store, catalog):
         self.settings, self.store, self.catalog = settings, store, catalog
@@ -216,9 +222,12 @@ class Assistant:
 
     def _get_all_products(self) -> list:
         prods = getattr(self.catalog, 'products', None)
-        if prods is None: return []
-        if isinstance(prods, dict): return list(prods.values())
-        if isinstance(prods, list): return prods
+        if prods is None:
+            return []
+        if isinstance(prods, dict):
+            return list(prods.values())
+        if isinstance(prods, list):
+            return prods
         return []
 
     async def answer(self, message, history, raw_message=None, session_uid=None):
@@ -284,6 +293,17 @@ class Assistant:
                     'handoff': False
                 }
 
+            # 1. ПРИВІТАННЯ ТА ПОДЯКА (до пошуку по каталогу, щоб не чіпляти випадкові товари)
+            if re.fullmatch(r'(?:добр\w*\s+(?:день|дня|ранок|ранку|вечір|вечора)|привіт|вітаю|здравствуйте|здрастуйте|хай|hello|hi)[!.,\s]*', q):
+                return {
+                    'reply': 'Доброго дня! Вітаємо в інтернет-магазині ABV Хімія. Підкажіть, будь ласка, який матеріал чи засіб ви шукаєте, або можливо бажаєте перевірити статус замовлення?',
+                    'products': [],
+                    'handoff': False
+                }
+
+            if re.fullmatch(r'(?:дякую|спасибі|ок|добре)[!.\s]*', q):
+                return {'reply': 'Будь ласка! Якщо потрібна допомога з вибором матеріалів — звертайтеся.', 'products': [], 'handoff': False}
+
             if q in self.cache:
                 c_reply, c_ids = self.cache[q]
                 c_items = [self.catalog.products[pid] for pid in c_ids if pid in getattr(self.catalog, 'products', {})]
@@ -292,7 +312,7 @@ class Assistant:
             if any(w in q for w in ('зміша', 'смеша')) and any(w in q for w in ('хлор', 'відбілювач', 'аміак', 'кислот')):
                 return {'reply': 'Не змішуйте ці засоби: можливе виділення небезпечних токсичних газів!', 'products': [], 'handoff': True}
 
-            # СТАТУС ЗАМОВЛЕННЯ В CRM (SalesDrive)
+            # 2. СТАТУС ЗАМОВЛЕННЯ В CRM (SalesDrive)
             order_patterns = [
                 r'(?:номер\s+)?(?:замовленн\w*|заявк\w*|посилк\w*|чек\w*|№|#)\s*[:№#\s]*([1-9]\d{3,7})\b',
                 r'\b([1-9]\d{3,7})\b'
@@ -335,7 +355,7 @@ class Assistant:
                     'handoff': False
                 }
 
-            # МИТТЄВА БАЗА ЗНАНЬ
+            # 3. МИТТЄВА БАЗА ЗНАНЬ
             items = []
             try:
                 if hasattr(self.catalog, 'search') and callable(self.catalog.search):
@@ -352,7 +372,7 @@ class Assistant:
             if ('обезжир' in q or 'знежир' in q) and 'ванн' in q:
                 return {'reply': EXPERT_KNOWLEDGE["знежирення_ванни"], 'products': [safe_public_product(p) for p in items[:4]], 'handoff': False}
 
-            # ПЕРЕВІРКА АРТИКУЛІВ
+            # 4. ПЕРЕВІРКА АРТИКУЛІВ
             if re.search(r'(?:артикул|арт|код|тов|модел)\b', q, re.IGNORECASE) or re.search(r'[a-zA-Zа-яА-Яіїєґ_-]+\d+', q):
                 art_match = re.search(r'([a-zA-Z0-9а-яА-Яіїєґ_-]{3,20})', q)
                 if art_match:
@@ -361,10 +381,7 @@ class Assistant:
                     if found:
                         return {'reply': "Знайшов позицію за артикулом:", 'products': [safe_public_product(p) for p in found[:3]], 'handoff': False}
 
-            if re.fullmatch(r'(?:дякую|спасибі|ок|добре)[!.\s]*', q):
-                return {'reply': 'Будь ласка! Якщо потрібна допомога з вибором матеріалів — звертайтеся.', 'products': [], 'handoff': False}
-
-            # FAST-PATH ВИКЛЮЧЕННЯ
+            # 5. FAST-PATH ВИКЛЮЧЕННЯ
             broad_terms = ('різниця', 'порівн', 'як', 'чому', 'що краще', 'фарба', 'фарбу', 'клей', 'емаль', 'лак', 'обезжир', 'знежир')
             if items and len(q.split()) <= 2 and not any(k in q for k in broad_terms):
                 return {
@@ -373,7 +390,7 @@ class Assistant:
                     'handoff': False
                 }
 
-            # ГЕНЕРАЦІЯ ЧЕРЕЗ ШІ (Gemini)
+            # 6. ГЕНЕРАЦІЯ ЧЕРЕЗ ШІ (Gemini)
             if getattr(self.settings, 'gemini_key', None):
                 result = await self.generate(message, history, items)
                 if result:
