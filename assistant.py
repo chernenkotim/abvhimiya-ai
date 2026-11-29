@@ -1,4 +1,4 @@
-"""Grounded consultation with contextual retrieval, SKU resolution, and SalesDrive order lookup."""
+"""Grounded consultation with contextual retrieval, SKU resolution, and SalesDrive order & payment lookup."""
 import asyncio
 import hashlib
 import json
@@ -87,6 +87,21 @@ def safe_public_product(p) -> dict:
     }
 
 
+def _extract_meta_options(meta: dict, field_name: str) -> dict:
+    """Витягує словник {id: назва} для довільного поля з meta-даних SalesDrive."""
+    result = {}
+    fields_meta = meta.get("fields") or {}
+    options = (fields_meta.get(field_name) or {}).get("options") or meta.get(field_name) or []
+    if isinstance(options, list):
+        for opt in options:
+            if isinstance(opt, dict) and "value" in opt:
+                result[str(opt["value"])] = str(opt.get("text") or opt.get("name") or "")
+    elif isinstance(options, dict):
+        for k, v in options.items():
+            result[str(k)] = v.get("text", str(v)) if isinstance(v, dict) else str(v)
+    return result
+
+
 async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dict:
     if not domain or not api_key:
         return {"found": False}
@@ -97,7 +112,7 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
 
     clean_domain = domain if domain.endswith('.salesdrive.me') else f"{domain}.salesdrive.me"
     base_url = f"https://{clean_domain}/api/order/list/"
-    headers = {"X-Api-Key": api_key, "Accept": "application/json", "User-Agent": "ABV-AI-Assistant/4.3"}
+    headers = {"X-Api-Key": api_key, "Accept": "application/json", "User-Agent": "ABV-AI-Assistant/4.4"}
 
     is_order_search = len(clean_digits) <= 8 and not clean_digits.startswith(('0', '380'))
 
@@ -124,18 +139,10 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
                     if not orders:
                         continue
 
-                    # 1. Будуємо словник статусів з meta-даних CRM
-                    status_map = {}
                     meta = data.get("meta") or {}
-                    fields_meta = meta.get("fields") or {}
-                    status_options = (fields_meta.get("statusId") or {}).get("options") or meta.get("statusId") or []
-                    if isinstance(status_options, list):
-                        for opt in status_options:
-                            if isinstance(opt, dict) and "value" in opt:
-                                status_map[str(opt["value"])] = str(opt.get("text") or opt.get("name") or "")
-                    elif isinstance(status_options, dict):
-                        for k, v in status_options.items():
-                            status_map[str(k)] = v.get("text", str(v)) if isinstance(v, dict) else str(v)
+                    status_map = _extract_meta_options(meta, "statusId")
+                    pay_status_map = _extract_meta_options(meta, "paymentStatus") or _extract_meta_options(meta, "payment_status")
+                    pay_method_map = _extract_meta_options(meta, "payment_method") or _extract_meta_options(meta, "paymentMethod")
 
                     m = None
                     if is_order_search:
@@ -150,7 +157,7 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
 
                     ext_id = m.get("externalId") or m.get("id") or query_str
 
-                    # 2. Витягуємо основний статус замовлення (через statusId або status)
+                    # 1. Основний статус замовлення
                     st_name = ""
                     raw_st_id = m.get("statusId")
                     if raw_st_id is not None:
@@ -165,7 +172,49 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
                         elif isinstance(st, str) and st.strip():
                             st_name = status_map.get(st.strip()) or st.strip()
 
-                    # 3. Шукаємо статус Нової Пошти у вкладених блоках доставки
+                    # 2. Статус оплати та спосіб оплати з CRM
+                    pay_status = ""
+                    raw_pay_st = m.get("paymentStatus") if m.get("paymentStatus") is not None else m.get("payment_status")
+                    if isinstance(raw_pay_st, dict):
+                        pay_status = raw_pay_st.get("text") or raw_pay_st.get("name") or ""
+                    elif raw_pay_st is not None and str(raw_pay_st).strip() != "":
+                        pay_status = pay_status_map.get(str(raw_pay_st), "")
+                        if not pay_status:
+                            if str(raw_pay_st) in ("1", "true", "True", "paid"):
+                                pay_status = "Оплачено"
+                            elif str(raw_pay_st) in ("0", "false", "False", "unpaid"):
+                                pay_status = "Не оплачено"
+                            else:
+                                pay_status = str(raw_pay_st)
+
+                    # Перевіряємо також прапорець isPaid або суму оплати payedAmount
+                    is_paid_flag = m.get("isPaid")
+                    payed_amount = m.get("payedAmount") or m.get("paymentAmount") or 0
+                    total_amount = m.get("paymentAmountTotal") or m.get("sum") or m.get("totalSum") or 0
+
+                    if not pay_status:
+                        if is_paid_flag in (True, 1, "1") or "оплачен" in st_name.lower():
+                            pay_status = "Оплачено"
+                        elif payed_amount and float(payed_amount) > 0:
+                            if total_amount and float(payed_amount) < float(total_amount):
+                                pay_status = f"Часткова оплата ({payed_amount} з {total_amount} грн)"
+                            else:
+                                pay_status = f"Оплачено ({payed_amount} грн)"
+                        else:
+                            pay_status = "Очікує оплати / не зафіксовано"
+
+                    # Спосіб оплати (Післяплата, На рахунок ФОП, Картка тощо)
+                    pay_method = ""
+                    raw_pm = m.get("payment_method") if m.get("payment_method") is not None else m.get("paymentMethod")
+                    if isinstance(raw_pm, dict):
+                        pay_method = raw_pm.get("text") or raw_pm.get("name") or ""
+                    elif raw_pm is not None and str(raw_pm).strip():
+                        pay_method = pay_method_map.get(str(raw_pm), "")
+
+                    if pay_method and pay_method.lower() not in pay_status.lower():
+                        pay_status = f"{pay_status} ({pay_method})"
+
+                    # 3. Статус Нової Пошти у вкладених блоках доставки
                     np_status = ""
                     np_blocks = m.get("ord_novaposhta") or m.get("ord_delivery_data") or []
                     if isinstance(np_blocks, dict):
@@ -200,6 +249,7 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
                         "found": True,
                         "order_id": ext_id,
                         "status": st_name,
+                        "payment_status": pay_status,
                         "ttn": ttn
                     }
     except Exception as e:
@@ -232,6 +282,19 @@ class Assistant:
             return prods
         return []
 
+    def _find_id_in_history(self, history: list) -> str | None:
+        """Шукає номер замовлення або телефон у попередніх повідомленнях діалогу."""
+        for msg in reversed(history or []):
+            txt = str(msg.get('text', ''))
+            m_ord = re.search(r'(?:№|#)\s*([1-9]\d{3,7})\b', txt)
+            if m_ord:
+                return m_ord.group(1)
+            if msg.get('role') == 'user':
+                m_num = re.search(r'\b([1-9]\d{3,7})\b', txt)
+                if m_num:
+                    return m_num.group(1)
+        return None
+
     async def answer(self, message, history, raw_message=None, session_uid=None):
         try:
             orig_text = str(raw_message or message or '').strip()
@@ -254,7 +317,7 @@ class Assistant:
                 if session_uid and hasattr(self.store, 'create_lead') and not is_duplicate:
                     try:
                         req_id = str(uuid.uuid4())
-                        note_text = "Клієнт залишив номер телефону в діалозі чату (запит на дзвінок / перевірку замовлення)."
+                        note_text = "Клієнт залишив номер телефону в діалозі чату (запит на дзвінок / перевірку замовлення або оплати)."
                         if orig_text != raw_phone:
                             note_text += f" Повідомлення: {redact(orig_text)}"
 
@@ -285,10 +348,11 @@ class Assistant:
                 )
                 if info.get("found"):
                     ttn_text = f"\n📦 ТТН Нової Пошти: {info['ttn']}" if info.get('ttn') else ""
+                    pay_text = f"\n💳 Оплата: {info['payment_status']}" if info.get('payment_status') else ""
                     return {
                         'reply': (
                             f"Дякую! Я передав ваш номер менеджеру для зв'язку, а також перевірив базу:\n\n"
-                            f"Замовлення №{info['order_id']}:\n• Статус: {info['status']}{ttn_text}"
+                            f"Замовлення №{info['order_id']}:\n• Статус: {info['status']}{pay_text}{ttn_text}"
                         ),
                         'products': [],
                         'handoff': False
@@ -300,10 +364,10 @@ class Assistant:
                     'handoff': False
                 }
 
-            # 1. ПРИВІТАННЯ ТА ПОДЯКА (до пошуку по каталогу, щоб не чіпляти випадкові товари)
+            # 1. ПРИВІТАННЯ ТА ПОДЯКА
             if re.fullmatch(r'(?:добр\w*\s+(?:день|дня|ранок|ранку|вечір|вечора)|привіт|вітаю|здравствуйте|здрастуйте|хай|hello|hi)[!.,\s]*', q):
                 return {
-                    'reply': 'Доброго дня! Вітаємо в інтернет-магазині ABV Хімія. Підкажіть, будь ласка, який матеріал чи засіб ви шукаєте, або можливо бажаєте перевірити статус замовлення?',
+                    'reply': 'Доброго дня! Вітаємо в інтернет-магазині ABV Хімія. Підкажіть, будь ласка, який матеріал чи засіб ви шукаєте, або можливо бажаєте перевірити статус замовлення чи оплати?',
                     'products': [],
                     'handoff': False
                 }
@@ -331,15 +395,24 @@ class Assistant:
             if any(w in q for w in ('зміша', 'смеша')) and any(w in q for w in ('хлор', 'відбілювач', 'аміак', 'кислот')):
                 return {'reply': 'Не змішуйте ці засоби: можливе виділення небезпечних токсичних газів!', 'products': [], 'handoff': True}
 
-            # 2. СТАТУС ЗАМОВЛЕННЯ В CRM (SalesDrive)
+            # 2. ПЕРЕВІРКА СТАТУСУ ОПЛАТИ ТА ЗАМОВЛЕННЯ В CRM (SalesDrive)
             order_patterns = [
-                r'(?:номер\s+)?(?:замовленн\w*|заявк\w*|посилк\w*|чек\w*|№|#)\s*[:№#\s]*([1-9]\d{3,7})\b',
+                r'(?:номер\s+)?(?:замовленн\w*|заявк\w*|посилк\w*|чек\w*|оплат\w*|№|#)\s*[:№#\s]*([1-9]\d{3,7})\b',
                 r'\b([1-9]\d{3,7})\b'
             ]
 
-            search_id = None
-            is_order_intent = bool(re.search(r'замовленн|заявк|статус|ттн|де посилка|де моє', q))
+            is_payment_intent = bool(re.search(
+                r'оплат\w*|оплатив|оплатила|сплат\w*|заплат\w*|гроші\s+дійшл|кошти\s+надійшл|переказ\w*|квитанц|чек\b',
+                q
+            ))
+            # Виключаємо запитання типу "як оплатити?" / "які реквізити для оплати?" — їх обробляє Gemini з інструкцією реквізитів
+            is_how_to_pay = bool(re.search(r'(?:як\s+оплат|реквізит|номер\s+карт|iban|рахунок|спосіб\s+оплат)', q))
+            if is_how_to_pay:
+                is_payment_intent = False
 
+            is_order_intent = bool(re.search(r'замовленн|заявк|статус|ттн|де посилка|де моє', q)) or is_payment_intent
+
+            search_id = None
             for pattern in order_patterns:
                 m = re.search(pattern, q, re.IGNORECASE)
                 if m:
@@ -347,6 +420,10 @@ class Assistant:
                         continue
                     search_id = m.group(1)
                     break
+
+            # Якщо клієнт питає "ви отримали оплату?" без номера, шукаємо номер замовлення в попередніх репліках діалогу
+            if not search_id and is_payment_intent:
+                search_id = self._find_id_in_history(history)
 
             if search_id:
                 info = await fetch_salesdrive_status(
@@ -356,20 +433,36 @@ class Assistant:
                 )
                 if info.get("found"):
                     ttn_text = f"\n📦 ТТН Нової Пошти: {info['ttn']}" if info.get('ttn') else ""
+                    pay_text = f"\n💳 Статус оплати: {info['payment_status']}" if info.get('payment_status') else ""
+                    if is_payment_intent:
+                        reply_msg = (
+                            f"Перевірив інформацію щодо оплати замовлення №{info['order_id']}:\n"
+                            f"• Оплата: {info['payment_status']}\n"
+                            f"• Статус замовлення: {info['status']}{ttn_text}"
+                        )
+                    else:
+                        reply_msg = f"Замовлення №{info['order_id']}:\n• Статус: {info['status']}{pay_text}{ttn_text}"
                     return {
-                        'reply': f"Замовлення №{info['order_id']}:\n• Статус: {info['status']}{ttn_text}",
+                        'reply': reply_msg,
                         'products': [],
                         'handoff': False
                     }
                 return {
-                    'reply': f"Замовлення за номером '{search_id}' не знайдено в базі. Будь ласка, перевірте правильність номера або залиште заявку менеджеру.",
+                    'reply': f"Замовлення за номером '{search_id}' не знайдено в базі. Будь ласка, перевірте правильність номера або залиште свій телефон — менеджер перевірить вручну.",
                     'products': [],
                     'handoff': True
                 }
 
+            if is_payment_intent and not search_id:
+                return {
+                    'reply': "Підкажіть, будь ласка, номер вашого замовлення (наприклад, 19286) або номер телефону, на який воно оформлене — я одразу перевірю статус оплати в системі!",
+                    'products': [],
+                    'handoff': False
+                }
+
             if is_order_intent and not search_id:
                 return {
-                    'reply': "Вкажіть номер замовлення (наприклад, 19178) або ваш номер телефону для перевірки статусу.",
+                    'reply': "Вкажіть номер замовлення (наприклад, 19286) або ваш номер телефону для перевірки статусу.",
                     'products': [],
                     'handoff': False
                 }
@@ -401,7 +494,7 @@ class Assistant:
                         return {'reply': "Знайшов позицію за артикулом:", 'products': [safe_public_product(p) for p in found[:3]], 'handoff': False}
 
             # 5. FAST-PATH ВИКЛЮЧЕННЯ
-            broad_terms = ('різниця', 'порівн', 'як', 'чому', 'що краще', 'фарба', 'фарбу', 'клей', 'емаль', 'лак', 'обезжир', 'знежир', 'замов', 'купит', 'ціна', 'скілк', 'достав', 'оплат')
+            broad_terms = ('різниця', 'порівн', 'як', 'чому', 'що краще', 'фарба', 'фарбу', 'клей', 'емаль', 'лак', 'обезжир', 'знежир', 'замов', 'купит', 'ціна', 'скілк', 'достав', 'оплат', 'сплат')
             if items and len(q.split()) <= 2 and not any(k in q for k in broad_terms):
                 return {
                     'reply': 'Ось що знайшов у каталозі за вашим запитом:',
