@@ -20,7 +20,8 @@ SYSTEM = '''Ти найкращий продавець-консультант і
 1. ЗАДАВАЙ ПИТАННЯ: Якщо клієнт пише загально (наприклад "мені потрібна синя фарба" або "шукаю клей"), не видавай суху відповідь. Обов'язково постав 1 уточнююче питання в кінці: "Вам потрібна аерозольна фарба, емаль чи гумова? Для якої поверхні (метал, дерево, пластик)?" або "Де будуть проводитись роботи — на вулиці чи в приміщенні?".
 2. РОБИ ДОПРОДАЖІ (Крос-сейл): Якщо клієнт вибрав фарбу чи емаль — завжди м'яко пропонуй додати розчинник (уайт-спірит/нефрас) для знежирення або розведення. Якщо бере епоксидку — нагадай про засоби захисту.
 3. ОПЛАТА ТА РЕКВІЗИТИ: Якщо клієнт запитує реквізити, як оплатити, або питає номер картки, видай цей текст: "Ось реквізити для оплати:\nРахунок (IBAN): UA593052990000026004020124857\nОтримувач: ФОП Черненко Ольга Сергіївна (ЄДРПОУ 3449906025)\nБанк: АТ КБ «ПРИВАТБАНК»\nПризначення платежу: Оплата інтернет-замовлення № [вкажіть номер вашого замовлення].\nПісля оплати, будь ласка, напишіть нам, щоб ми якнайшвидше відправили товар!"
-4. Базуй характеристики товарів ВИКЛЮЧНО на масиві facts. Вказуй id товарів у product_ids. Не пиши ціни в тексті.
+4. ОФОРМЛЕННЯ ЗАМОВЛЕННЯ: Якщо клієнт хоче купити конкретний товар із facts, підкажи характеристики та попроси залишити його номер телефону прямо тут у чаті, щоб менеджер швидко оформив відправку.
+5. Базуй характеристики товарів ВИКЛЮЧНО на масиві facts. Вказуй id товарів у product_ids. Не пиши ціни в тексті.
 
 АБСОЛЮТНО ВАЖЛИВО: Твоя відповідь має бути ТІЛЬКИ валідним JSON без зайвого тексту навколо:
 {"text": "тут твій текст для клієнта", "product_ids": ["id1", "id2"], "handoff": false}'''
@@ -96,7 +97,7 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
 
     clean_domain = domain if domain.endswith('.salesdrive.me') else f"{domain}.salesdrive.me"
     base_url = f"https://{clean_domain}/api/order/list/"
-    headers = {"X-Api-Key": api_key, "Accept": "application/json", "User-Agent": "ABV-AI-Assistant/4.2"}
+    headers = {"X-Api-Key": api_key, "Accept": "application/json", "User-Agent": "ABV-AI-Assistant/4.3"}
 
     is_order_search = len(clean_digits) <= 8 and not clean_digits.startswith(('0', '380'))
 
@@ -212,6 +213,7 @@ class Assistant:
         self.settings, self.store, self.catalog = settings, store, catalog
         self.semaphore = asyncio.Semaphore(15)
         self.cache = {}
+        self.recent_leads = {}
         self.http_client = httpx.AsyncClient(
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
             timeout=httpx.Timeout(connect=3.0, read=12.0, write=3.0, pool=3.0)
@@ -245,7 +247,11 @@ class Assistant:
                     digits = re.sub(r'\D', '', raw_phone)
                     norm_phone = f"+38{digits[-10:]}" if len(digits) >= 10 else raw_phone
 
-                if session_uid and hasattr(self.store, 'create_lead'):
+                lead_key = f"{session_uid}:{norm_phone}"
+                now = time.monotonic()
+                is_duplicate = (now - self.recent_leads.get(lead_key, 0)) < 300
+
+                if session_uid and hasattr(self.store, 'create_lead') and not is_duplicate:
                     try:
                         req_id = str(uuid.uuid4())
                         note_text = "Клієнт залишив номер телефону в діалозі чату (запит на дзвінок / перевірку замовлення)."
@@ -268,6 +274,7 @@ class Assistant:
                             'demo': getattr(self.settings, 'demo', False)
                         }
                         self.store.create_lead(req_id, session_uid, fp, payload)
+                        self.recent_leads[lead_key] = now
                     except Exception as lead_err:
                         log.warning(f"Auto-lead from phone failed: {lead_err}")
 
@@ -301,8 +308,20 @@ class Assistant:
                     'handoff': False
                 }
 
-            if re.fullmatch(r'(?:дякую|спасибі|ок|добре)[!.\s]*', q):
+            if re.fullmatch(r'(?:дякую|спасибі|ок|добре|зрозумів|зрозуміла)[!.\s]*', q):
                 return {'reply': 'Будь ласка! Якщо потрібна допомога з вибором матеріалів — звертайтеся.', 'products': [], 'handoff': False}
+
+            # 1.5. НАМІР ОФОРМИТИ ЗАМОВЛЕННЯ / КУПИТИ
+            if re.fullmatch(r'(?:можна\s+замовити|як\s+замовити|хочу\s+замовити|оформити\s+замовлення|як\s+купити|хочу\s+купити|замовити)[?!.,\s]*', q):
+                return {
+                    'reply': (
+                        'Звісно! Ви можете оформити замовлення через кошик на сайті або просто написати сюди в чат, '
+                        'який саме товар і в якій кількості вам потрібен — і залишити ваш номер телефону. '
+                        'Менеджер усе оформить і зв’яжеться з вами!'
+                    ),
+                    'products': [],
+                    'handoff': False
+                }
 
             if q in self.cache:
                 c_reply, c_ids = self.cache[q]
@@ -382,7 +401,7 @@ class Assistant:
                         return {'reply': "Знайшов позицію за артикулом:", 'products': [safe_public_product(p) for p in found[:3]], 'handoff': False}
 
             # 5. FAST-PATH ВИКЛЮЧЕННЯ
-            broad_terms = ('різниця', 'порівн', 'як', 'чому', 'що краще', 'фарба', 'фарбу', 'клей', 'емаль', 'лак', 'обезжир', 'знежир')
+            broad_terms = ('різниця', 'порівн', 'як', 'чому', 'що краще', 'фарба', 'фарбу', 'клей', 'емаль', 'лак', 'обезжир', 'знежир', 'замов', 'купит', 'ціна', 'скілк', 'достав', 'оплат')
             if items and len(q.split()) <= 2 and not any(k in q for k in broad_terms):
                 return {
                     'reply': 'Ось що знайшов у каталозі за вашим запитом:',
