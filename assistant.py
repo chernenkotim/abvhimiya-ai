@@ -88,7 +88,6 @@ def safe_public_product(p) -> dict:
 
 
 def _extract_meta_options(meta: dict, field_name: str) -> dict:
-    """Витягує словник {id: назва} для довільного поля з meta-даних SalesDrive."""
     result = {}
     fields_meta = meta.get("fields") or {}
     options = (fields_meta.get(field_name) or {}).get("options") or meta.get(field_name) or []
@@ -112,7 +111,7 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
 
     clean_domain = domain if domain.endswith('.salesdrive.me') else f"{domain}.salesdrive.me"
     base_url = f"https://{clean_domain}/api/order/list/"
-    headers = {"X-Api-Key": api_key, "Accept": "application/json", "User-Agent": "ABV-AI-Assistant/4.4"}
+    headers = {"X-Api-Key": api_key, "Accept": "application/json", "User-Agent": "ABV-AI-Assistant/4.5"}
 
     is_order_search = len(clean_digits) <= 8 and not clean_digits.startswith(('0', '380'))
 
@@ -157,7 +156,6 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
 
                     ext_id = m.get("externalId") or m.get("id") or query_str
 
-                    # 1. Основний статус замовлення
                     st_name = ""
                     raw_st_id = m.get("statusId")
                     if raw_st_id is not None:
@@ -172,7 +170,6 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
                         elif isinstance(st, str) and st.strip():
                             st_name = status_map.get(st.strip()) or st.strip()
 
-                    # 2. Статус оплати та спосіб оплати з CRM
                     pay_status = ""
                     raw_pay_st = m.get("paymentStatus") if m.get("paymentStatus") is not None else m.get("payment_status")
                     if isinstance(raw_pay_st, dict):
@@ -187,7 +184,6 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
                             else:
                                 pay_status = str(raw_pay_st)
 
-                    # Перевіряємо також прапорець isPaid або суму оплати payedAmount
                     is_paid_flag = m.get("isPaid")
                     payed_amount = m.get("payedAmount") or m.get("paymentAmount") or 0
                     total_amount = m.get("paymentAmountTotal") or m.get("sum") or m.get("totalSum") or 0
@@ -203,7 +199,6 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
                         else:
                             pay_status = "Очікує оплати / не зафіксовано"
 
-                    # Спосіб оплати (Післяплата, На рахунок ФОП, Картка тощо)
                     pay_method = ""
                     raw_pm = m.get("payment_method") if m.get("payment_method") is not None else m.get("paymentMethod")
                     if isinstance(raw_pm, dict):
@@ -214,7 +209,6 @@ async def fetch_salesdrive_status(domain: str, api_key: str, target: str) -> dic
                     if pay_method and pay_method.lower() not in pay_status.lower():
                         pay_status = f"{pay_status} ({pay_method})"
 
-                    # 3. Статус Нової Пошти у вкладених блоках доставки
                     np_status = ""
                     np_blocks = m.get("ord_novaposhta") or m.get("ord_delivery_data") or []
                     if isinstance(np_blocks, dict):
@@ -282,8 +276,54 @@ class Assistant:
             return prods
         return []
 
+    def _find_products_by_code(self, q: str) -> tuple[list, str | None]:
+        """Точний пошук товару за кодом/артикулом (ігнорує звичайні слова типу 'добрий')."""
+        candidates = []
+
+        # 1. Явний код після ключових слів: "код товару 008031", "артикул АВ-12", "арт. 5239"
+        for m in re.finditer(r'(?:артикул|арт\.?|код(?:\s+товару)?|sku)\s*[:№#\-\s]*([a-zA-Z0-9а-яА-Яіїєґ_-]{2,25})', q, re.IGNORECASE):
+            candidates.append(m.group(1))
+
+        # 2. Будь-який токен у тексті, що містить цифри (наприклад "008031" або "ABV-123")
+        for m in re.finditer(r'\b(?=[a-zA-Zа-яА-Яіїєґ0-9_-]*\d)[a-zA-Zа-яА-Яіїєґ0-9_-]{3,25}\b', q):
+            if m.group(0) not in candidates:
+                candidates.append(m.group(0))
+
+        if not candidates:
+            return [], None
+
+        all_prods = self._get_all_products()
+        for raw_cand in candidates:
+            cand = normalize_code(raw_cand)
+            cand_no_zeros = cand.lstrip('0') or cand
+            if len(cand) < 2:
+                continue
+
+            exact_matches = []
+            partial_matches = []
+
+            for p in all_prods:
+                pid = normalize_code(getattr(p, 'id', '') if not isinstance(p, dict) else p.get('id', ''))
+                vcode = normalize_code(getattr(p, 'vendor_code', '') if not isinstance(p, dict) else p.get('vendor_code', ''))
+                sku = normalize_code(getattr(p, 'sku', '') if not isinstance(p, dict) else p.get('sku', ''))
+                pname = normalize_code(getattr(p, 'name', '') if not isinstance(p, dict) else p.get('name', ''))
+
+                codes = [c for c in (pid, vcode, sku) if c]
+                codes_no_zeros = [c.lstrip('0') or c for c in codes]
+
+                if cand in codes or cand_no_zeros in codes_no_zeros:
+                    exact_matches.append(p)
+                elif any(cand in c for c in codes) or cand in pname:
+                    partial_matches.append(p)
+
+            if exact_matches:
+                return exact_matches, raw_cand
+            if partial_matches:
+                return partial_matches, raw_cand
+
+        return [], candidates[0]
+
     def _find_id_in_history(self, history: list) -> str | None:
-        """Шукає номер замовлення або телефон у попередніх повідомленнях діалогу."""
         for msg in reversed(history or []):
             txt = str(msg.get('text', ''))
             m_ord = re.search(r'(?:№|#)\s*([1-9]\d{3,7})\b', txt)
@@ -317,7 +357,7 @@ class Assistant:
                 if session_uid and hasattr(self.store, 'create_lead') and not is_duplicate:
                     try:
                         req_id = str(uuid.uuid4())
-                        note_text = "Клієнт залишив номер телефону в діалозі чату (запит на дзвінок / перевірку замовлення або оплати)."
+                        note_text = "Клієнт залишив номер телефону в діалозі чату (запит на дзвінок / перевірку замовлення або товару)."
                         if orig_text != raw_phone:
                             note_text += f" Повідомлення: {redact(orig_text)}"
 
@@ -395,7 +435,58 @@ class Assistant:
             if any(w in q for w in ('зміша', 'смеша')) and any(w in q for w in ('хлор', 'відбілювач', 'аміак', 'кислот')):
                 return {'reply': 'Не змішуйте ці засоби: можливе виділення небезпечних токсичних газів!', 'products': [], 'handoff': True}
 
-            # 2. ПЕРЕВІРКА СТАТУСУ ОПЛАТИ ТА ЗАМОВЛЕННЯ В CRM (SalesDrive)
+            # 2. ПЕРЕВІРКА АРТИКУЛІВ / КОДІВ ТОВАРІВ (до перевірки замовлень, якщо вказано "код товару" / "артикул")
+            is_sku_query = bool(re.search(r'(?:артикул|арт\.?|код(?:\s+товару)?|sku)\b', q, re.IGNORECASE))
+            if is_sku_query or re.search(r'(?:^|\s)(?:0\d{3,10}|[a-zA-Zа-яА-Яіїєґ]{1,5}[-_]?\d{3,10})(?:\s|$|\?)', q):
+                found_by_code, searched_code = self._find_products_by_code(q)
+                if found_by_code:
+                    main_prod = found_by_code[0]
+                    pub = safe_public_product(main_prod)
+                    p_name = pub.get('name', 'Товар')
+                    is_avail = pub.get('available', True)
+
+                    if is_avail:
+                        reply_txt = (
+                            f"Знайшов товар за кодом **{searched_code}**: **{p_name}** — зараз **є в наявності**!\n\n"
+                            f"Ви можете оформити замовлення через картку нижче або просто залишити ваш номер телефону тут у чаті, і менеджер швидко все оформить."
+                        )
+                        return {'reply': reply_txt, 'products': [safe_public_product(p) for p in found_by_code[:3]], 'handoff': False}
+                    else:
+                        # Шукаємо схожі товари в наявності як альтернативу
+                        alts = []
+                        try:
+                            if hasattr(self.catalog, 'search') and callable(self.catalog.search):
+                                for cand_p in self.catalog.search(p_name):
+                                    c_pub = safe_public_product(cand_p)
+                                    if c_pub.get('id') != pub.get('id') and c_pub.get('available', True):
+                                        alts.append(cand_p)
+                                    if len(alts) >= 2:
+                                        break
+                        except Exception:
+                            pass
+
+                        alt_hint = "\n\nНижче також підібрав схожі позиції, які зараз є в наявності." if alts else ""
+                        reply_txt = (
+                            f"Знайшов за кодом **{searched_code}**: **{p_name}**.\n"
+                            f"На жаль, ця позиція зараз **тимчасово відсутня в наявності**, а точна дата поставки в каталозі не вказана.\n\n"
+                            f"Залиште, будь ласка, ваш номер телефону — менеджер уточнить дату надходження на складі та повідомить вам!{alt_hint}"
+                        )
+                        return {
+                            'reply': reply_txt,
+                            'products': [safe_public_product(p) for p in ([main_prod] + alts)],
+                            'handoff': True
+                        }
+                elif is_sku_query and searched_code:
+                    return {
+                        'reply': (
+                            f"На жаль, товар із кодом **{searched_code}** не знайдено в актуальному вивантаженні каталогу (можливо, позиція архівна або тимчасово знята з сайту).\n\n"
+                            f"Залиште ваш номер телефону або напишіть назву товару — менеджер перевірить наявність по складу 1С!"
+                        ),
+                        'products': [],
+                        'handoff': True
+                    }
+
+            # 3. ПЕРЕВІРКА СТАТУСУ ОПЛАТИ ТА ЗАМОВЛЕННЯ В CRM (SalesDrive)
             order_patterns = [
                 r'(?:номер\s+)?(?:замовленн\w*|заявк\w*|посилк\w*|чек\w*|оплат\w*|№|#)\s*[:№#\s]*([1-9]\d{3,7})\b',
                 r'\b([1-9]\d{3,7})\b'
@@ -405,7 +496,6 @@ class Assistant:
                 r'оплат\w*|оплатив|оплатила|сплат\w*|заплат\w*|гроші\s+дійшл|кошти\s+надійшл|переказ\w*|квитанц|чек\b',
                 q
             ))
-            # Виключаємо запитання типу "як оплатити?" / "які реквізити для оплати?" — їх обробляє Gemini з інструкцією реквізитів
             is_how_to_pay = bool(re.search(r'(?:як\s+оплат|реквізит|номер\s+карт|iban|рахунок|спосіб\s+оплат)', q))
             if is_how_to_pay:
                 is_payment_intent = False
@@ -421,7 +511,6 @@ class Assistant:
                     search_id = m.group(1)
                     break
 
-            # Якщо клієнт питає "ви отримали оплату?" без номера, шукаємо номер замовлення в попередніх репліках діалогу
             if not search_id and is_payment_intent:
                 search_id = self._find_id_in_history(history)
 
@@ -467,7 +556,7 @@ class Assistant:
                     'handoff': False
                 }
 
-            # 3. МИТТЄВА БАЗА ЗНАНЬ
+            # 4. МИТТЄВА БАЗА ЗНАНЬ
             items = []
             try:
                 if hasattr(self.catalog, 'search') and callable(self.catalog.search):
@@ -484,17 +573,8 @@ class Assistant:
             if ('обезжир' in q or 'знежир' in q) and 'ванн' in q:
                 return {'reply': EXPERT_KNOWLEDGE["знежирення_ванни"], 'products': [safe_public_product(p) for p in items[:4]], 'handoff': False}
 
-            # 4. ПЕРЕВІРКА АРТИКУЛІВ
-            if re.search(r'(?:артикул|арт|код|тов|модел)\b', q, re.IGNORECASE) or re.search(r'[a-zA-Zа-яА-Яіїєґ_-]+\d+', q):
-                art_match = re.search(r'([a-zA-Z0-9а-яА-Яіїєґ_-]{3,20})', q)
-                if art_match:
-                    cand = normalize_code(art_match.group(1))
-                    found = [p for p in self._get_all_products() if cand in normalize_code(getattr(p, 'id', '')) or cand in normalize_code(getattr(p, 'vendor_code', ''))]
-                    if found:
-                        return {'reply': "Знайшов позицію за артикулом:", 'products': [safe_public_product(p) for p in found[:3]], 'handoff': False}
-
             # 5. FAST-PATH ВИКЛЮЧЕННЯ
-            broad_terms = ('різниця', 'порівн', 'як', 'чому', 'що краще', 'фарба', 'фарбу', 'клей', 'емаль', 'лак', 'обезжир', 'знежир', 'замов', 'купит', 'ціна', 'скілк', 'достав', 'оплат', 'сплат')
+            broad_terms = ('різниця', 'порівн', 'як', 'чому', 'що краще', 'фарба', 'фарбу', 'клей', 'емаль', 'лак', 'обезжир', 'знежир', 'замов', 'купит', 'ціна', 'скілк', 'достав', 'оплат', 'сплат', 'наявн')
             if items and len(q.split()) <= 2 and not any(k in q for k in broad_terms):
                 return {
                     'reply': 'Ось що знайшов у каталозі за вашим запитом:',
